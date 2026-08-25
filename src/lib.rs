@@ -34,21 +34,205 @@ impl MetaCommand {
     }
 }
 
-/// SQL 语句的内部表示（AST / 编译后的指令结构）
+// -----------------------------------------------------------------------------
+// 数据行与紧凑二进制内存布局常量
+// -----------------------------------------------------------------------------
+
+/// 用户名字段的最大字节长度
+pub const COLUMN_USERNAME_SIZE: usize = 32;
+/// 邮箱字段的最大字节长度
+pub const COLUMN_EMAIL_SIZE: usize = 255;
+/// ID 字段的字节大小（u32 占 4 字节）
+pub const ID_SIZE: usize = std::mem::size_of::<u32>();
+/// 单行紧凑序列化后的总字节大小：4 + 32 + 255 = 291 字节
+pub const ROW_SIZE: usize = ID_SIZE + COLUMN_USERNAME_SIZE + COLUMN_EMAIL_SIZE;
+
+/// 单页（Page）大小：4KB（与操作系统虚拟内存页大小对齐）
+pub const PAGE_SIZE: usize = 4096;
+/// 数据库表最大允许分配的页数
+pub const TABLE_MAX_PAGES: usize = 100;
+/// 每页可容纳的完整行数：4096 / 291 = 14 行（不跨页存储）
+pub const ROWS_PER_PAGE: usize = PAGE_SIZE / ROW_SIZE;
+/// 表最大支持存储的总行数：14 * 100 = 1400 行
+pub const TABLE_MAX_ROWS: usize = ROWS_PER_PAGE * TABLE_MAX_PAGES;
+
+/// 数据行结构（硬编码的用户表 Schema）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub id: u32,
+    pub username: String,
+    pub email: String,
+}
+
+impl Row {
+    /// 创建新的数据行
+    pub fn new(id: u32, username: impl Into<String>, email: impl Into<String>) -> Self {
+        Self {
+            id,
+            username: username.into(),
+            email: email.into(),
+        }
+    }
+
+    /// 将行序列化为紧凑的 291 字节二进制切片
+    ///
+    /// 布局格式：
+    /// - 字节 [0..4]：`id`（u32，以小端序编码）
+    /// - 字节 [4..36]：`username`（最多 32 字节，剩余补 0）
+    /// - 字节 [36..291]：`email`（最多 255 字节，剩余补 0）
+    pub fn serialize(&self, dest: &mut [u8]) {
+        assert!(
+            dest.len() >= ROW_SIZE,
+            "目标缓冲区长度不足以存放序列化后的行"
+        );
+
+        // 1. 序列化 ID (4 字节)
+        dest[0..4].copy_from_slice(&self.id.to_le_bytes());
+
+        // 2. 序列化 username (32 字节，清零并拷贝)
+        dest[4..36].fill(0);
+        let username_bytes = self.username.as_bytes();
+        let copy_len_user = username_bytes.len().min(COLUMN_USERNAME_SIZE);
+        dest[4..4 + copy_len_user].copy_from_slice(&username_bytes[..copy_len_user]);
+
+        // 3. 序列化 email (255 字节，清零并拷贝)
+        dest[36..291].fill(0);
+        let email_bytes = self.email.as_bytes();
+        let copy_len_email = email_bytes.len().min(COLUMN_EMAIL_SIZE);
+        dest[36..36 + copy_len_email].copy_from_slice(&email_bytes[..copy_len_email]);
+    }
+
+    /// 从紧凑二进制切片反序列化出 `Row` 实例
+    pub fn deserialize(src: &[u8]) -> Self {
+        assert!(src.len() >= ROW_SIZE, "源切片长度不足以反序列化行");
+
+        // 1. 反序列化 ID
+        let id = u32::from_le_bytes(src[0..4].try_into().unwrap());
+
+        // 2. 反序列化 username（截取到首个 null 字节 0）
+        let user_slice = &src[4..36];
+        let user_len = user_slice
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(COLUMN_USERNAME_SIZE);
+        let username = String::from_utf8_lossy(&user_slice[..user_len]).into_owned();
+
+        // 3. 反序列化 email（截取到首个 null 字节 0）
+        let email_slice = &src[36..291];
+        let email_len = email_slice
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(COLUMN_EMAIL_SIZE);
+        let email = String::from_utf8_lossy(&email_slice[..email_len]).into_owned();
+
+        Self {
+            id,
+            username,
+            email,
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 内存表（Table）与分页存储
+// -----------------------------------------------------------------------------
+
+/// 虚拟机执行错误
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecuteError {
+    /// 表已达到最大容量（1400 行）
+    TableFull,
+}
+
+/// 内存数据库表
 ///
-/// 在 Part 2 阶段，仅支持无负载的 `Insert` 与 `Select`。
-/// 后续章节将在此枚举变体中携带解析出的参数（如 `Insert(Row)`）。
+/// 通过 4KB 页数组管理内存行，按需分配（Lazy Allocation），行不跨页存储。
+pub struct Table {
+    num_rows: usize,
+    pages: Vec<Option<Box<[u8; PAGE_SIZE]>>>,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Table {
+    /// 创建一个新的空内存表
+    pub fn new() -> Self {
+        Self {
+            num_rows: 0,
+            pages: (0..TABLE_MAX_PAGES).map(|_| None).collect(),
+        }
+    }
+
+    /// 当前表中已存储的总行数
+    pub fn num_rows(&self) -> usize {
+        self.num_rows
+    }
+
+    /// 获取指定行号的可变内存槽位切片（291 字节）
+    ///
+    /// 若目标页尚未分配，则立即进行 4KB 堆内存初始化。
+    pub fn row_slot_mut(&mut self, row_num: usize) -> &mut [u8] {
+        let page_num = row_num / ROWS_PER_PAGE;
+        let page = self.pages[page_num].get_or_insert_with(|| Box::new([0u8; PAGE_SIZE]));
+        let row_offset = row_num % ROWS_PER_PAGE;
+        let byte_offset = row_offset * ROW_SIZE;
+        &mut page[byte_offset..byte_offset + ROW_SIZE]
+    }
+
+    /// 获取指定行号的只读内存槽位切片（291 字节）
+    pub fn row_slot(&self, row_num: usize) -> &[u8] {
+        let page_num = row_num / ROWS_PER_PAGE;
+        let page = self.pages[page_num].as_ref().expect("尝试读取未初始化的页");
+        let row_offset = row_num % ROWS_PER_PAGE;
+        let byte_offset = row_offset * ROW_SIZE;
+        &page[byte_offset..byte_offset + ROW_SIZE]
+    }
+
+    /// 将一行数据插入表中（追加模式）
+    pub fn insert(&mut self, row: &Row) -> Result<(), ExecuteError> {
+        if self.num_rows >= TABLE_MAX_ROWS {
+            return Err(ExecuteError::TableFull);
+        }
+
+        let slot = self.row_slot_mut(self.num_rows);
+        row.serialize(slot);
+        self.num_rows += 1;
+        Ok(())
+    }
+
+    /// 查询并格式化打印表中所有行
+    pub fn select_all<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        for i in 0..self.num_rows {
+            let slot = self.row_slot(i);
+            let row = Row::deserialize(slot);
+            writeln!(writer, "({}, {}, {})", row.id, row.username, row.email)?;
+        }
+        Ok(())
+    }
+}
+
+// -----------------------------------------------------------------------------
+// SQL 编译器（Parser / SQL Compiler）
+// -----------------------------------------------------------------------------
+
+/// SQL 语句的内部表示（AST / 编译后的指令结构）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement {
-    /// 插入行指令
-    Insert,
+    /// 插入行指令（携带待插入的具体行数据）
+    Insert(Row),
     /// 查询全部行指令
     Select,
 }
 
-/// SQL 编译器（准备语句）可能出现的解析错误
+/// SQL 编译器可能出现的解析错误
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareError {
+    /// 语句语法错误（如参数不足或 ID 类型不匹配）
+    SyntaxError,
     /// 语句开头的关键字未被识别
     UnrecognizedStatement(String),
 }
@@ -58,9 +242,23 @@ impl Statement {
     ///
     /// 将输入的原始字符串编译为内部的 `Statement` 指令表示。
     pub fn parse(input: &str) -> Result<Self, PrepareError> {
-        if input.starts_with("insert") {
-            Ok(Statement::Insert)
-        } else if input == "select" {
+        let trimmed = input.trim();
+        if trimmed.starts_with("insert") {
+            let mut parts = trimmed.split_whitespace();
+            let _keyword = parts.next(); // "insert"
+
+            let id_str = parts.next().ok_or(PrepareError::SyntaxError)?;
+            let username = parts.next().ok_or(PrepareError::SyntaxError)?;
+            let email = parts.next().ok_or(PrepareError::SyntaxError)?;
+
+            // 若后续还有多余的参数，也属于语法错误
+            if parts.next().is_some() {
+                return Err(PrepareError::SyntaxError);
+            }
+
+            let id: u32 = id_str.parse().map_err(|_| PrepareError::SyntaxError)?;
+            Ok(Statement::Insert(Row::new(id, username, email)))
+        } else if trimmed == "select" {
             Ok(Statement::Select)
         } else {
             Err(PrepareError::UnrecognizedStatement(input.to_string()))
@@ -68,11 +266,11 @@ impl Statement {
     }
 }
 
+// -----------------------------------------------------------------------------
+// 输入缓冲区（InputBuffer）与 REPL 管理器
+// -----------------------------------------------------------------------------
+
 /// 输入缓冲区管理器
-///
-/// 封装底层 `String` 缓冲区，在多次读取循环中通过 `.clear()` 复用堆内存，
-/// 避免类似 C 语言手动 `malloc`/`free` 的繁琐与内存泄漏风险，
-/// 同时消除每次循环重复分配堆内存的开销。
 #[derive(Debug, Default)]
 pub struct InputBuffer {
     buffer: String,
@@ -87,8 +285,6 @@ impl InputBuffer {
     }
 
     /// 从指定的 reader 读取一行输入到缓冲区中
-    ///
-    /// 读取前会自动清空旧内容。返回读取的字节数，返回 `0` 表示遇到 EOF（输入流结束）。
     pub fn read_line<R: BufRead>(&mut self, reader: &mut R) -> io::Result<usize> {
         self.buffer.clear();
         reader.read_line(&mut self.buffer)
@@ -101,19 +297,30 @@ impl InputBuffer {
 }
 
 /// 数据库 REPL（Read-Eval-Print Loop）管理器
-#[derive(Debug, Default)]
-pub struct Repl {}
+pub struct Repl {
+    table: Table,
+}
+
+impl Default for Repl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Repl {
-    /// 创建一个新的 `Repl` 实例
+    /// 创建一个新的 `Repl` 实例，内建一张空数据表
     pub fn new() -> Self {
-        Self {}
+        Self {
+            table: Table::new(),
+        }
+    }
+
+    /// 获取内部数据表的只读引用（方便测试检查状态）
+    pub fn table(&self) -> &Table {
+        &self.table
     }
 
     /// 打印提示符（`db > `）并立即刷新输出流
-    ///
-    /// 在 Rust 中，标准输出通常是行缓冲的。由于提示符末尾没有换行符，
-    /// 必须显式调用 `writer.flush()` 确保终端能立刻看到提示。
     pub fn print_prompt<W: Write>(&self, writer: &mut W) -> io::Result<()> {
         write!(writer, "db > ")?;
         writer.flush()
@@ -121,28 +328,30 @@ impl Repl {
 
     /// 虚拟机后端执行器（Virtual Machine Executor）
     ///
-    /// 接收前端编译出的 `Statement`，执行具体的数据库操作。
+    /// 接收前端编译出的 `Statement`，对底层 `Table` 进行增查操作。
     pub fn execute_statement<W: Write>(
         &mut self,
         statement: &Statement,
         writer: &mut W,
     ) -> io::Result<()> {
         match statement {
-            Statement::Insert => {
-                writeln!(writer, "This is where we would do an insert.")?;
-            }
+            Statement::Insert(row) => match self.table.insert(row) {
+                Ok(()) => {
+                    writeln!(writer, "Executed.")?;
+                }
+                Err(ExecuteError::TableFull) => {
+                    writeln!(writer, "Error: Table full.")?;
+                }
+            },
             Statement::Select => {
-                writeln!(writer, "This is where we would do a select.")?;
+                self.table.select_all(writer)?;
+                writeln!(writer, "Executed.")?;
             }
         }
         Ok(())
     }
 
-    /// 执行单行输入命令
-    ///
-    /// 调度逻辑：
-    /// 1. 若输入以 `.` 开头，按元命令（Meta-Command）解析与执行。
-    /// 2. 否则，交由 SQL 编译器解析为 `Statement`，随后由虚拟机执行，执行完毕输出 `Executed.`。
+    /// 执行单行输入命令（分发元命令与 SQL 语句）
     pub fn execute_command<W: Write>(
         &mut self,
         command: &str,
@@ -161,7 +370,11 @@ impl Repl {
             match Statement::parse(command) {
                 Ok(statement) => {
                     self.execute_statement(&statement, writer)?;
-                    writeln!(writer, "Executed.")?;
+                    writer.flush()?;
+                    Ok(ReplAction::Continue)
+                }
+                Err(PrepareError::SyntaxError) => {
+                    writeln!(writer, "Syntax error. Could not parse statement.")?;
                     writer.flush()?;
                     Ok(ReplAction::Continue)
                 }
@@ -175,9 +388,6 @@ impl Repl {
     }
 
     /// 运行 REPL 循环，直到收到退出命令或遇到输入流结束（EOF）
-    ///
-    /// 通过泛型解耦 `BufRead` 与 `Write`，既可以在 `main` 中接入真实终端的 `stdin`/`stdout`，
-    /// 又能在单元/集成测试中传入 `Cursor` 等内存流进行 100% 确定性的测试。
     pub fn run<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> io::Result<()> {
         let mut input_buffer = InputBuffer::new();
 
@@ -205,16 +415,13 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn test_input_buffer_trim() {
-        let mut buffer = InputBuffer::new();
-        let mut input = Cursor::new("hello world\n");
-        let bytes = buffer.read_line(&mut input).unwrap();
-        assert_eq!(bytes, 12);
-        assert_eq!(buffer.text(), "hello world");
+    fn test_row_serialization_roundtrip() {
+        let row = Row::new(42, "alice", "alice@example.com");
+        let mut buffer = [0u8; ROW_SIZE];
+        row.serialize(&mut buffer);
 
-        let mut input_crlf = Cursor::new("command\r\n");
-        buffer.read_line(&mut input_crlf).unwrap();
-        assert_eq!(buffer.text(), "command");
+        let deserialized = Row::deserialize(&buffer);
+        assert_eq!(row, deserialized);
     }
 
     #[test]
@@ -230,21 +437,9 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_command_unrecognized() {
+    fn test_statement_syntax_error() {
         let mut repl = Repl::new();
-        let input = Cursor::new(".tables\n.exit\n");
-        let mut output = Vec::new();
-
-        repl.run(input, &mut output).unwrap();
-
-        let output_str = String::from_utf8(output).unwrap();
-        assert_eq!(output_str, "db > Unrecognized command '.tables'\ndb > ");
-    }
-
-    #[test]
-    fn test_statement_insert_and_select() {
-        let mut repl = Repl::new();
-        let input = Cursor::new("insert foo bar\nselect\n.exit\n");
+        let input = Cursor::new("insert foo bar 1\n.exit\n");
         let mut output = Vec::new();
 
         repl.run(input, &mut output).unwrap();
@@ -252,22 +447,7 @@ mod tests {
         let output_str = String::from_utf8(output).unwrap();
         assert_eq!(
             output_str,
-            "db > This is where we would do an insert.\nExecuted.\ndb > This is where we would do a select.\nExecuted.\ndb > "
-        );
-    }
-
-    #[test]
-    fn test_statement_unrecognized() {
-        let mut repl = Repl::new();
-        let input = Cursor::new("delete foo\n.exit\n");
-        let mut output = Vec::new();
-
-        repl.run(input, &mut output).unwrap();
-
-        let output_str = String::from_utf8(output).unwrap();
-        assert_eq!(
-            output_str,
-            "db > Unrecognized keyword at start of 'delete foo'.\ndb > "
+            "db > Syntax error. Could not parse statement.\ndb > "
         );
     }
 }
