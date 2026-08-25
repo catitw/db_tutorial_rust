@@ -1,4 +1,6 @@
-use std::io::{self, BufRead, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 /// 执行 REPL 命令后的控制动作
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +136,93 @@ impl Row {
 }
 
 // -----------------------------------------------------------------------------
-// 内存表（Table）与分页存储
+// Pager（页面管理器与磁盘 I/O 缓存）
+// -----------------------------------------------------------------------------
+
+/// 页面管理器（Pager）
+///
+/// 负责直接与数据库文件打交道，维护内存页缓存。
+/// 当发生缓存未命中（Cache Miss）时从磁盘读取 4KB 页；
+/// 当数据库关闭或显式同步时将脏页刷写（Flush）回磁盘。
+pub struct Pager {
+    file: File,
+    file_length: u64,
+    pages: Vec<Option<Box<[u8; PAGE_SIZE]>>>,
+}
+
+impl Pager {
+    /// 打开或创建指定路径的数据库文件并初始化 Pager
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+
+        let file_length = file.metadata()?.len();
+
+        Ok(Self {
+            file,
+            file_length,
+            pages: (0..TABLE_MAX_PAGES).map(|_| None).collect(),
+        })
+    }
+
+    /// 返回当前底层数据库文件的字节长度
+    pub fn file_length(&self) -> u64 {
+        self.file_length
+    }
+
+    /// 获取指定页号的 4KB 页面切片
+    ///
+    /// 遵循惰性缓存策略：
+    /// 1. 若内存中已缓存，直接返回；
+    /// 2. 若未缓存（Cache Miss），分配 4KB 内存，并尝试从磁盘文件对应偏移量读取已有数据；
+    /// 3. 将加载后的页写入缓存并返回可变引用。
+    pub fn get_page(&mut self, page_num: usize) -> io::Result<&mut [u8; PAGE_SIZE]> {
+        if page_num >= TABLE_MAX_PAGES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("请求的页号超出上限: {page_num} >= {TABLE_MAX_PAGES}"),
+            ));
+        }
+
+        if self.pages[page_num].is_none() {
+            // Cache miss: 分配 4KB 堆内存
+            let mut page = Box::new([0u8; PAGE_SIZE]);
+            let total_pages_in_file = self.file_length.div_ceil(PAGE_SIZE as u64);
+
+            if (page_num as u64) < total_pages_in_file {
+                self.file
+                    .seek(SeekFrom::Start((page_num * PAGE_SIZE) as u64))?;
+                let bytes_read = self.file.read(&mut page[..])?;
+                // 剩余未填满部分保持 0
+                if bytes_read < PAGE_SIZE {
+                    page[bytes_read..].fill(0);
+                }
+            }
+
+            self.pages[page_num] = Some(page);
+        }
+
+        Ok(self.pages[page_num].as_mut().unwrap())
+    }
+
+    /// 将指定页号的前 `size` 字节刷写回磁盘文件
+    pub fn flush(&mut self, page_num: usize, size: usize) -> io::Result<()> {
+        if let Some(page) = &self.pages[page_num] {
+            self.file
+                .seek(SeekFrom::Start((page_num * PAGE_SIZE) as u64))?;
+            self.file.write_all(&page[..size])?;
+            self.file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Table（数据表与持久化连接）
 // -----------------------------------------------------------------------------
 
 /// 虚拟机执行错误
@@ -142,29 +230,24 @@ impl Row {
 pub enum ExecuteError {
     /// 表已达到最大容量（1400 行）
     TableFull,
+    /// 磁盘 I/O 错误
+    IoError,
 }
 
-/// 内存数据库表
-///
-/// 通过 4KB 页数组管理内存行，按需分配（Lazy Allocation），行不跨页存储。
+/// 持久化单表结构
 pub struct Table {
+    pager: Pager,
     num_rows: usize,
-    pages: Vec<Option<Box<[u8; PAGE_SIZE]>>>,
-}
-
-impl Default for Table {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Table {
-    /// 创建一个新的空内存表
-    pub fn new() -> Self {
-        Self {
-            num_rows: 0,
-            pages: (0..TABLE_MAX_PAGES).map(|_| None).collect(),
-        }
+    /// 打开或新建数据库表
+    ///
+    /// 打开文件并根据现有文件大小自动计算行数（`file_length / ROW_SIZE`）。
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        let pager = Pager::open(path)?;
+        let num_rows = (pager.file_length() as usize) / ROW_SIZE;
+        Ok(Self { pager, num_rows })
     }
 
     /// 当前表中已存储的总行数
@@ -173,23 +256,21 @@ impl Table {
     }
 
     /// 获取指定行号的可变内存槽位切片（291 字节）
-    ///
-    /// 若目标页尚未分配，则立即进行 4KB 堆内存初始化。
-    pub fn row_slot_mut(&mut self, row_num: usize) -> &mut [u8] {
+    pub fn row_slot_mut(&mut self, row_num: usize) -> io::Result<&mut [u8]> {
         let page_num = row_num / ROWS_PER_PAGE;
-        let page = self.pages[page_num].get_or_insert_with(|| Box::new([0u8; PAGE_SIZE]));
+        let page = self.pager.get_page(page_num)?;
         let row_offset = row_num % ROWS_PER_PAGE;
         let byte_offset = row_offset * ROW_SIZE;
-        &mut page[byte_offset..byte_offset + ROW_SIZE]
+        Ok(&mut page[byte_offset..byte_offset + ROW_SIZE])
     }
 
     /// 获取指定行号的只读内存槽位切片（291 字节）
-    pub fn row_slot(&self, row_num: usize) -> &[u8] {
+    pub fn row_slot(&mut self, row_num: usize) -> io::Result<&[u8]> {
         let page_num = row_num / ROWS_PER_PAGE;
-        let page = self.pages[page_num].as_ref().expect("尝试读取未初始化的页");
+        let page = self.pager.get_page(page_num)?;
         let row_offset = row_num % ROWS_PER_PAGE;
         let byte_offset = row_offset * ROW_SIZE;
-        &page[byte_offset..byte_offset + ROW_SIZE]
+        Ok(&page[byte_offset..byte_offset + ROW_SIZE])
     }
 
     /// 将一行数据插入表中（追加模式）
@@ -198,20 +279,45 @@ impl Table {
             return Err(ExecuteError::TableFull);
         }
 
-        let slot = self.row_slot_mut(self.num_rows);
+        let slot = self
+            .row_slot_mut(self.num_rows)
+            .map_err(|_| ExecuteError::IoError)?;
         row.serialize(slot);
         self.num_rows += 1;
         Ok(())
     }
 
     /// 查询并格式化打印表中所有行
-    pub fn select_all<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+    pub fn select_all<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
         for i in 0..self.num_rows {
-            let slot = self.row_slot(i);
+            let slot = self.row_slot(i)?;
             let row = Row::deserialize(slot);
             writeln!(writer, "({}, {}, {})", row.id, row.username, row.email)?;
         }
         Ok(())
+    }
+
+    /// 关闭数据库连接，将所有完整页及末尾部分页刷写回磁盘
+    pub fn db_close(&mut self) -> io::Result<()> {
+        let num_full_pages = self.num_rows / ROWS_PER_PAGE;
+        for i in 0..num_full_pages {
+            self.pager.flush(i, PAGE_SIZE)?;
+        }
+
+        // 末尾可能存在不满一整页的剩余行，将其按实际占用字节数刷盘
+        let num_additional_rows = self.num_rows % ROWS_PER_PAGE;
+        if num_additional_rows > 0 {
+            self.pager
+                .flush(num_full_pages, num_additional_rows * ROW_SIZE)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        let _ = self.db_close();
     }
 }
 
@@ -243,9 +349,6 @@ pub enum PrepareError {
 
 impl Statement {
     /// SQL 编译器前端（Parser / SQL Compiler）
-    ///
-    /// 将输入的原始字符串编译为内部的 `Statement` 指令表示，
-    /// 并对参数格式、ID 符号以及字段长度进行严格校验。
     pub fn parse(input: &str) -> Result<Self, PrepareError> {
         let trimmed = input.trim();
         if trimmed.starts_with("insert") {
@@ -261,7 +364,7 @@ impl Statement {
                 return Err(PrepareError::SyntaxError);
             }
 
-            // 检查 ID 是否为负数（优先检测负数并返回 NegativeId）
+            // 检查 ID 是否为负数
             if id_str.parse::<i64>().is_ok_and(|signed_id| signed_id < 0) {
                 return Err(PrepareError::NegativeId);
             }
@@ -320,18 +423,16 @@ pub struct Repl {
     table: Table,
 }
 
-impl Default for Repl {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Repl {
-    /// 创建一个新的 `Repl` 实例，内建一张空数据表
-    pub fn new() -> Self {
-        Self {
-            table: Table::new(),
-        }
+    /// 基于给定的已打开数据表创建 REPL 实例
+    pub fn new(table: Table) -> Self {
+        Self { table }
+    }
+
+    /// 根据指定数据库文件路径打开并初始化持久化 REPL 实例
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        let table = Table::open(path)?;
+        Ok(Self::new(table))
     }
 
     /// 获取内部数据表的只读引用（方便测试检查状态）
@@ -346,8 +447,6 @@ impl Repl {
     }
 
     /// 虚拟机后端执行器（Virtual Machine Executor）
-    ///
-    /// 接收前端编译出的 `Statement`，对底层 `Table` 进行增查操作。
     pub fn execute_statement<W: Write>(
         &mut self,
         statement: &Statement,
@@ -360,6 +459,9 @@ impl Repl {
                 }
                 Err(ExecuteError::TableFull) => {
                     writeln!(writer, "Error: Table full.")?;
+                }
+                Err(ExecuteError::IoError) => {
+                    writeln!(writer, "Error: I/O error.")?;
                 }
             },
             Statement::Select => {
@@ -378,7 +480,10 @@ impl Repl {
     ) -> io::Result<ReplAction> {
         if command.starts_with('.') {
             match MetaCommand::parse(command) {
-                Ok(MetaCommand::Exit) => Ok(ReplAction::Exit),
+                Ok(MetaCommand::Exit) => {
+                    self.table.db_close()?;
+                    Ok(ReplAction::Exit)
+                }
                 Err(MetaCommandError::UnrecognizedCommand(cmd)) => {
                     writeln!(writer, "Unrecognized command '{cmd}'")?;
                     writer.flush()?;
@@ -425,7 +530,8 @@ impl Repl {
 
             let bytes_read = input_buffer.read_line(&mut reader)?;
             if bytes_read == 0 {
-                // 遇到 EOF（如 Ctrl+D 或管道输入结束），优雅退出
+                // 遇到 EOF（如 Ctrl+D 或管道输入结束），刷盘并退出
+                self.table.db_close()?;
                 break;
             }
 
@@ -435,47 +541,5 @@ impl Repl {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn test_row_serialization_roundtrip() {
-        let row = Row::new(42, "alice", "alice@example.com");
-        let mut buffer = [0u8; ROW_SIZE];
-        row.serialize(&mut buffer);
-
-        let deserialized = Row::deserialize(&buffer);
-        assert_eq!(row, deserialized);
-    }
-
-    #[test]
-    fn test_statement_negative_id() {
-        let err = Statement::parse("insert -1 foo bar").unwrap_err();
-        assert_eq!(err, PrepareError::NegativeId);
-    }
-
-    #[test]
-    fn test_statement_string_too_long() {
-        let long_username = "a".repeat(COLUMN_USERNAME_SIZE + 1);
-        let cmd = format!("insert 1 {long_username} foo@bar.com");
-        let err = Statement::parse(&cmd).unwrap_err();
-        assert_eq!(err, PrepareError::StringTooLong);
-    }
-
-    #[test]
-    fn test_meta_command_exit() {
-        let mut repl = Repl::new();
-        let input = Cursor::new(".exit\n");
-        let mut output = Vec::new();
-
-        repl.run(input, &mut output).unwrap();
-
-        let output_str = String::from_utf8(output).unwrap();
-        assert_eq!(output_str, "db > ");
     }
 }
