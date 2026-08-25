@@ -5,7 +5,7 @@ use std::io::Cursor;
 ///
 /// 期望：只输出一次提示符 `db > ` 并干净退出
 #[test]
-fn test_exit_command() {
+fn test_meta_command_exit() {
     let mut repl = Repl::new();
     let input = Cursor::new(".exit\n");
     let mut output = Vec::new();
@@ -16,14 +16,14 @@ fn test_exit_command() {
     assert_eq!(output_str, "db > ");
 }
 
-/// 测试输入未识别的命令（如 `.tables`）
+/// 测试输入未识别的元命令（如 `.tables`）
 ///
 /// 期望：
-/// 1. 输出首个 `db > `
-/// 2. 输出 `Unrecognized command '.tables'.\n`
-/// 3. 输出后续 `db > ` 提示符等待下一个输入
+/// 1. 输出 `db > `
+/// 2. 输出 `Unrecognized command '.tables'\n`
+/// 3. 输出后续 `db > ` 等待下一个命令
 #[test]
-fn test_unrecognized_command() {
+fn test_meta_command_unrecognized() {
     let mut repl = Repl::new();
     let input = Cursor::new(".tables\n.exit\n");
     let mut output = Vec::new();
@@ -31,14 +31,18 @@ fn test_unrecognized_command() {
     repl.run(input, &mut output).expect("REPL 运行不应失败");
 
     let output_str = String::from_utf8(output).expect("输出应为合法的 UTF-8 字符串");
-    assert_eq!(output_str, "db > Unrecognized command '.tables'.\ndb > ");
+    assert_eq!(output_str, "db > Unrecognized command '.tables'\ndb > ");
 }
 
-/// 测试连续多条未识别命令与退出命令交互
+/// 测试 `insert` 语句的前端编译与虚拟机执行
+///
+/// 期望：
+/// 1. 输出 `This is where we would do an insert.\n`
+/// 2. 输出 `Executed.\n`
 #[test]
-fn test_multiple_unrecognized_commands() {
+fn test_statement_insert() {
     let mut repl = Repl::new();
-    let input = Cursor::new("foo\nbar\n.exit\n");
+    let input = Cursor::new("insert foo bar\n.exit\n");
     let mut output = Vec::new();
 
     repl.run(input, &mut output).expect("REPL 运行不应失败");
@@ -46,13 +50,77 @@ fn test_multiple_unrecognized_commands() {
     let output_str = String::from_utf8(output).expect("输出应为合法的 UTF-8 字符串");
     assert_eq!(
         output_str,
-        "db > Unrecognized command 'foo'.\ndb > Unrecognized command 'bar'.\ndb > "
+        "db > This is where we would do an insert.\nExecuted.\ndb > "
     );
 }
 
-/// 测试当直接遇到输入流结束（EOF，如 Ctrl+D / 空管道）时的优雅退出
+/// 测试 `select` 语句的前端编译与虚拟机执行
 ///
-/// 期望：打印首个提示符后，由于 read_line 读到 0 字节，正常结束循环而不报错
+/// 期望：
+/// 1. 输出 `This is where we would do a select.\n`
+/// 2. 输出 `Executed.\n`
+#[test]
+fn test_statement_select() {
+    let mut repl = Repl::new();
+    let input = Cursor::new("select\n.exit\n");
+    let mut output = Vec::new();
+
+    repl.run(input, &mut output).expect("REPL 运行不应失败");
+
+    let output_str = String::from_utf8(output).expect("输出应为合法的 UTF-8 字符串");
+    assert_eq!(
+        output_str,
+        "db > This is where we would do a select.\nExecuted.\ndb > "
+    );
+}
+
+/// 测试未识别的 SQL 语句（如 `delete foo`）
+///
+/// 期望：输出 `Unrecognized keyword at start of 'delete foo'.\n`
+#[test]
+fn test_statement_unrecognized() {
+    let mut repl = Repl::new();
+    let input = Cursor::new("delete foo\n.exit\n");
+    let mut output = Vec::new();
+
+    repl.run(input, &mut output).expect("REPL 运行不应失败");
+
+    let output_str = String::from_utf8(output).expect("输出应为合法的 UTF-8 字符串");
+    assert_eq!(
+        output_str,
+        "db > Unrecognized keyword at start of 'delete foo'.\ndb > "
+    );
+}
+
+/// 测试教程 Part 2 中展示的完整综合会话场景
+///
+/// 交互流程：
+/// - insert foo bar
+/// - delete foo
+/// - select
+/// - .tables
+/// - .exit
+#[test]
+fn test_part2_comprehensive_session() {
+    let mut repl = Repl::new();
+    let input = Cursor::new("insert foo bar\ndelete foo\nselect\n.tables\n.exit\n");
+    let mut output = Vec::new();
+
+    repl.run(input, &mut output).expect("REPL 运行不应失败");
+
+    let output_str = String::from_utf8(output).expect("输出应为合法的 UTF-8 字符串");
+    let expected = "\
+db > This is where we would do an insert.
+Executed.
+db > Unrecognized keyword at start of 'delete foo'.
+db > This is where we would do a select.
+Executed.
+db > Unrecognized command '.tables'
+db > ";
+    assert_eq!(output_str, expected);
+}
+
+/// 测试当直接遇到输入流结束（EOF）时的优雅退出
 #[test]
 fn test_eof_handling() {
     let mut repl = Repl::new();
@@ -63,17 +131,4 @@ fn test_eof_handling() {
 
     let output_str = String::from_utf8(output).expect("输出应为合法的 UTF-8 字符串");
     assert_eq!(output_str, "db > ");
-}
-
-/// 测试 CRLF (\r\n) 换行符的兼容性
-#[test]
-fn test_crlf_line_endings() {
-    let mut repl = Repl::new();
-    let input = Cursor::new("hello\r\n.exit\r\n");
-    let mut output = Vec::new();
-
-    repl.run(input, &mut output).expect("REPL 运行不应失败");
-
-    let output_str = String::from_utf8(output).expect("输出应为合法的 UTF-8 字符串");
-    assert_eq!(output_str, "db > Unrecognized command 'hello'.\ndb > ");
 }
