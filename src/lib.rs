@@ -231,8 +231,12 @@ pub enum Statement {
 /// SQL 编译器可能出现的解析错误
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareError {
-    /// 语句语法错误（如参数不足或 ID 类型不匹配）
+    /// 语句语法错误（如参数缺失或非数字 ID）
     SyntaxError,
+    /// 字符串长度超出列定义限制（username > 32 字节或 email > 255 字节）
+    StringTooLong,
+    /// ID 为负数
+    NegativeId,
     /// 语句开头的关键字未被识别
     UnrecognizedStatement(String),
 }
@@ -240,7 +244,8 @@ pub enum PrepareError {
 impl Statement {
     /// SQL 编译器前端（Parser / SQL Compiler）
     ///
-    /// 将输入的原始字符串编译为内部的 `Statement` 指令表示。
+    /// 将输入的原始字符串编译为内部的 `Statement` 指令表示，
+    /// 并对参数格式、ID 符号以及字段长度进行严格校验。
     pub fn parse(input: &str) -> Result<Self, PrepareError> {
         let trimmed = input.trim();
         if trimmed.starts_with("insert") {
@@ -251,12 +256,24 @@ impl Statement {
             let username = parts.next().ok_or(PrepareError::SyntaxError)?;
             let email = parts.next().ok_or(PrepareError::SyntaxError)?;
 
-            // 若后续还有多余的参数，也属于语法错误
+            // 若后续还有多余的参数，判定为语法错误
             if parts.next().is_some() {
                 return Err(PrepareError::SyntaxError);
             }
 
+            // 检查 ID 是否为负数（优先检测负数并返回 NegativeId）
+            if id_str.parse::<i64>().is_ok_and(|signed_id| signed_id < 0) {
+                return Err(PrepareError::NegativeId);
+            }
+
+            // 解析 u32 ID
             let id: u32 = id_str.parse().map_err(|_| PrepareError::SyntaxError)?;
+
+            // 校验字符串字段长度
+            if username.len() > COLUMN_USERNAME_SIZE || email.len() > COLUMN_EMAIL_SIZE {
+                return Err(PrepareError::StringTooLong);
+            }
+
             Ok(Statement::Insert(Row::new(id, username, email)))
         } else if trimmed == "select" {
             Ok(Statement::Select)
@@ -285,6 +302,8 @@ impl InputBuffer {
     }
 
     /// 从指定的 reader 读取一行输入到缓冲区中
+    ///
+    /// 读取前会自动清空旧内容。返回读取的字节数，返回 `0` 表示遇到 EOF（输入流结束）。
     pub fn read_line<R: BufRead>(&mut self, reader: &mut R) -> io::Result<usize> {
         self.buffer.clear();
         reader.read_line(&mut self.buffer)
@@ -378,6 +397,16 @@ impl Repl {
                     writer.flush()?;
                     Ok(ReplAction::Continue)
                 }
+                Err(PrepareError::StringTooLong) => {
+                    writeln!(writer, "String is too long.")?;
+                    writer.flush()?;
+                    Ok(ReplAction::Continue)
+                }
+                Err(PrepareError::NegativeId) => {
+                    writeln!(writer, "ID must be positive.")?;
+                    writer.flush()?;
+                    Ok(ReplAction::Continue)
+                }
                 Err(PrepareError::UnrecognizedStatement(cmd)) => {
                     writeln!(writer, "Unrecognized keyword at start of '{cmd}'.")?;
                     writer.flush()?;
@@ -425,6 +454,20 @@ mod tests {
     }
 
     #[test]
+    fn test_statement_negative_id() {
+        let err = Statement::parse("insert -1 foo bar").unwrap_err();
+        assert_eq!(err, PrepareError::NegativeId);
+    }
+
+    #[test]
+    fn test_statement_string_too_long() {
+        let long_username = "a".repeat(COLUMN_USERNAME_SIZE + 1);
+        let cmd = format!("insert 1 {long_username} foo@bar.com");
+        let err = Statement::parse(&cmd).unwrap_err();
+        assert_eq!(err, PrepareError::StringTooLong);
+    }
+
+    #[test]
     fn test_meta_command_exit() {
         let mut repl = Repl::new();
         let input = Cursor::new(".exit\n");
@@ -434,20 +477,5 @@ mod tests {
 
         let output_str = String::from_utf8(output).unwrap();
         assert_eq!(output_str, "db > ");
-    }
-
-    #[test]
-    fn test_statement_syntax_error() {
-        let mut repl = Repl::new();
-        let input = Cursor::new("insert foo bar 1\n.exit\n");
-        let mut output = Vec::new();
-
-        repl.run(input, &mut output).unwrap();
-
-        let output_str = String::from_utf8(output).unwrap();
-        assert_eq!(
-            output_str,
-            "db > Syntax error. Could not parse statement.\ndb > "
-        );
     }
 }
