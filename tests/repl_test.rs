@@ -1,5 +1,6 @@
 use db_tutorial_rust::{
-    COLUMN_EMAIL_SIZE, COLUMN_USERNAME_SIZE, ROWS_PER_PAGE, Repl, TABLE_MAX_ROWS,
+    COLUMN_EMAIL_SIZE, COLUMN_USERNAME_SIZE, Cursor as DbCursor, ROWS_PER_PAGE, Repl, Row,
+    TABLE_MAX_ROWS, Table,
 };
 use std::fs;
 use std::io::Cursor;
@@ -283,4 +284,92 @@ fn test_table_full_error() {
             .any(|&line| line.contains("Error: Table full."))
     );
     assert_eq!(repl.table().num_rows(), TABLE_MAX_ROWS);
+}
+
+/// 测试空表上的 Cursor 起始状态与边界标记
+#[test]
+fn test_cursor_empty_table() {
+    let db = TempDb::new();
+    let mut table = Table::open(db.path()).expect("打开数据库失败");
+
+    let start_cursor = DbCursor::table_start(&mut table);
+    assert_eq!(start_cursor.row_num, 0);
+    assert!(start_cursor.end_of_table);
+
+    let end_cursor = DbCursor::table_end(&mut table);
+    assert_eq!(end_cursor.row_num, 0);
+    assert!(end_cursor.end_of_table);
+}
+/// 测试使用 Cursor 顺序遍历多行数据及 advance 状态推进
+#[test]
+fn test_cursor_traversal_and_advance() {
+    let db = TempDb::new();
+    let mut table = Table::open(db.path()).expect("打开数据库失败");
+    let rows = vec![
+        Row::new(1, "alice", "alice@example.com"),
+        Row::new(2, "bob", "bob@example.com"),
+        Row::new(3, "charlie", "charlie@example.com"),
+    ];
+    for row in &rows {
+        table.insert(row).expect("插入行应成功");
+    }
+    assert_eq!(table.num_rows(), 3);
+
+    // 使用 Cursor 逐行遍历并验证每一行数据与状态
+    let mut cursor = table.start();
+    for (i, expected_row) in rows.iter().enumerate() {
+        assert_eq!(cursor.row_num, i);
+        assert!(!cursor.end_of_table);
+
+        let slot = cursor.value().expect("读取槽位数据应成功");
+        let actual_row = Row::deserialize(slot);
+        assert_eq!(&actual_row, expected_row);
+
+        cursor.advance();
+    }
+
+    // 遍历完毕后，游标应处于表末尾状态
+    assert_eq!(cursor.row_num, 3);
+    assert!(cursor.end_of_table);
+}
+
+/// 测试通过 Cursor::value_mut 修改行数据
+#[test]
+fn test_cursor_value_mut_modification() {
+    let db = TempDb::new();
+    let mut table = Table::open(db.path()).expect("打开数据库失败");
+
+    let initial_row = Row::new(1, "alice", "alice@example.com");
+    table.insert(&initial_row).expect("插入初始行成功");
+
+    // 使用 Cursor 获得可变槽位并写入新数据
+    let updated_row = Row::new(1, "alice_updated", "alice_new@example.com");
+    {
+        let mut cursor = table.start();
+        assert!(!cursor.end_of_table);
+        let slot = cursor.value_mut().expect("获取可变槽位成功");
+        updated_row.serialize(slot);
+    }
+
+    // 再次读回验证修改已生效
+    let mut cursor = table.start();
+    let slot = cursor.value().expect("读取槽位成功");
+    let row = Row::deserialize(slot);
+    assert_eq!(row, updated_row);
+}
+
+/// 测试 table.end() 返回正确的末尾追加位置
+#[test]
+fn test_cursor_end_position() {
+    let db = TempDb::new();
+    let mut table = Table::open(db.path()).expect("打开数据库失败");
+
+    for i in 1..=5 {
+        let row = Row::new(i, format!("user{i}"), format!("user{i}@example.com"));
+        table.insert(&row).expect("插入成功");
+    }
+
+    let end_cursor = table.end();
+    assert_eq!(end_cursor.row_num, 5);
+    assert!(end_cursor.end_of_table);
 }

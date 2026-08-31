@@ -255,44 +255,39 @@ impl Table {
         self.num_rows
     }
 
-    /// 获取指定行号的可变内存槽位切片（291 字节）
-    pub fn row_slot_mut(&mut self, row_num: usize) -> io::Result<&mut [u8]> {
-        let page_num = row_num / ROWS_PER_PAGE;
-        let page = self.pager.get_page(page_num)?;
-        let row_offset = row_num % ROWS_PER_PAGE;
-        let byte_offset = row_offset * ROW_SIZE;
-        Ok(&mut page[byte_offset..byte_offset + ROW_SIZE])
+    /// 获取指向表起始位置的游标（指向第 0 行）
+    pub fn start(&mut self) -> Cursor<'_> {
+        Cursor::table_start(self)
     }
 
-    /// 获取指定行号的只读内存槽位切片（291 字节）
-    pub fn row_slot(&mut self, row_num: usize) -> io::Result<&[u8]> {
-        let page_num = row_num / ROWS_PER_PAGE;
-        let page = self.pager.get_page(page_num)?;
-        let row_offset = row_num % ROWS_PER_PAGE;
-        let byte_offset = row_offset * ROW_SIZE;
-        Ok(&page[byte_offset..byte_offset + ROW_SIZE])
+    /// 获取指向表末尾的游标（指向插入追加位置）
+    pub fn end(&mut self) -> Cursor<'_> {
+        Cursor::table_end(self)
     }
 
-    /// 将一行数据插入表中（追加模式）
+    /// 将一行数据插入表中（追加模式，使用 Cursor 定位并写入）
     pub fn insert(&mut self, row: &Row) -> Result<(), ExecuteError> {
         if self.num_rows >= TABLE_MAX_ROWS {
             return Err(ExecuteError::TableFull);
         }
 
-        let slot = self
-            .row_slot_mut(self.num_rows)
-            .map_err(|_| ExecuteError::IoError)?;
-        row.serialize(slot);
+        {
+            let mut cursor = self.end();
+            let slot = cursor.value_mut().map_err(|_| ExecuteError::IoError)?;
+            row.serialize(slot);
+        }
         self.num_rows += 1;
         Ok(())
     }
 
-    /// 查询并格式化打印表中所有行
+    /// 查询并格式化打印表中所有行（使用 Cursor 顺序遍历）
     pub fn select_all<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        for i in 0..self.num_rows {
-            let slot = self.row_slot(i)?;
+        let mut cursor = self.start();
+        while !cursor.end_of_table {
+            let slot = cursor.value()?;
             let row = Row::deserialize(slot);
             writeln!(writer, "({}, {}, {})", row.id, row.username, row.email)?;
+            cursor.advance();
         }
         Ok(())
     }
@@ -318,6 +313,71 @@ impl Table {
 impl Drop for Table {
     fn drop(&mut self) {
         let _ = self.db_close();
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Cursor（游标抽象：位置定位与遍历器）
+// -----------------------------------------------------------------------------
+
+/// 数据表游标（Cursor）
+///
+/// 代表表中某个具体数据行的访问位置。
+/// 通过将数据定位逻辑从虚拟机与上层逻辑中解耦，为后续平滑迁移至 B-Tree 索引树奠定基础。
+pub struct Cursor<'a> {
+    /// 借用的数据表可变引用
+    pub table: &'a mut Table,
+    /// 当前指向的逻辑行号
+    pub row_num: usize,
+    /// 是否已越过表末尾（One past the last element）
+    pub end_of_table: bool,
+}
+
+impl<'a> Cursor<'a> {
+    /// 在指定表起始位置创建新游标（指向第 0 行）
+    pub fn table_start(table: &'a mut Table) -> Self {
+        let end_of_table = table.num_rows == 0;
+        Self {
+            table,
+            row_num: 0,
+            end_of_table,
+        }
+    }
+
+    /// 在指定表末尾位置创建新游标（指向表末尾追加位置）
+    pub fn table_end(table: &'a mut Table) -> Self {
+        let num_rows = table.num_rows;
+        Self {
+            table,
+            row_num: num_rows,
+            end_of_table: true,
+        }
+    }
+
+    /// 获取当前游标所指向槽位的只读字节切片（291 字节）
+    pub fn value(&mut self) -> io::Result<&[u8]> {
+        let page_num = self.row_num / ROWS_PER_PAGE;
+        let page = self.table.pager.get_page(page_num)?;
+        let row_offset = self.row_num % ROWS_PER_PAGE;
+        let byte_offset = row_offset * ROW_SIZE;
+        Ok(&page[byte_offset..byte_offset + ROW_SIZE])
+    }
+
+    /// 获取当前游标所指向槽位的可变字节切片（291 字节）
+    pub fn value_mut(&mut self) -> io::Result<&mut [u8]> {
+        let page_num = self.row_num / ROWS_PER_PAGE;
+        let page = self.table.pager.get_page(page_num)?;
+        let row_offset = self.row_num % ROWS_PER_PAGE;
+        let byte_offset = row_offset * ROW_SIZE;
+        Ok(&mut page[byte_offset..byte_offset + ROW_SIZE])
+    }
+
+    /// 将游标前进到下一行
+    pub fn advance(&mut self) {
+        self.row_num += 1;
+        if self.row_num >= self.table.num_rows {
+            self.end_of_table = true;
+        }
     }
 }
 
@@ -438,6 +498,11 @@ impl Repl {
     /// 获取内部数据表的只读引用（方便测试检查状态）
     pub fn table(&self) -> &Table {
         &self.table
+    }
+
+    /// 获取内部数据表的可变引用（方便测试与高级数据操作）
+    pub fn table_mut(&mut self) -> &mut Table {
+        &mut self.table
     }
 
     /// 打印提示符（`db > `）并立即刷新输出流
