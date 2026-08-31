@@ -11,11 +11,15 @@ pub enum ReplAction {
     Exit,
 }
 
-/// 元命令（以 `.` 开头的非 SQL 操作指令，如 `.exit`）
+/// 元命令（以 `.` 开头的非 SQL 操作指令，如 `.exit`, `.constants`, `.btree`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetaCommand {
     /// 退出数据库会话
     Exit,
+    /// 打印系统常量
+    Constants,
+    /// 打印 B-Tree 结构
+    BTree,
 }
 
 /// 解析元命令时可能出现的错误
@@ -28,10 +32,11 @@ pub enum MetaCommandError {
 impl MetaCommand {
     /// 解析以 `.` 开头的元命令字符串
     pub fn parse(input: &str) -> Result<Self, MetaCommandError> {
-        if input == ".exit" {
-            Ok(MetaCommand::Exit)
-        } else {
-            Err(MetaCommandError::UnrecognizedCommand(input.to_string()))
+        match input.trim() {
+            ".exit" => Ok(MetaCommand::Exit),
+            ".constants" => Ok(MetaCommand::Constants),
+            ".btree" => Ok(MetaCommand::BTree),
+            cmd => Err(MetaCommandError::UnrecognizedCommand(cmd.to_string())),
         }
     }
 }
@@ -53,11 +58,150 @@ pub const ROW_SIZE: usize = ID_SIZE + COLUMN_USERNAME_SIZE + COLUMN_EMAIL_SIZE;
 pub const PAGE_SIZE: usize = 4096;
 /// 数据库表最大允许分配的页数
 pub const TABLE_MAX_PAGES: usize = 100;
-/// 每页可容纳的完整行数：4096 / 291 = 14 行（不跨页存储）
-pub const ROWS_PER_PAGE: usize = PAGE_SIZE / ROW_SIZE;
-/// 表最大支持存储的总行数：14 * 100 = 1400 行
-pub const TABLE_MAX_ROWS: usize = ROWS_PER_PAGE * TABLE_MAX_PAGES;
 
+// -----------------------------------------------------------------------------
+// B-Tree 节点类型与内存布局常量
+// -----------------------------------------------------------------------------
+
+/// B-Tree 节点类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NodeType {
+    /// 内部路由节点（Internal Node）
+    Internal = 0,
+    /// 叶子数据节点（Leaf Node）
+    Leaf = 1,
+}
+
+// 节点通用头部（Common Node Header Layout）
+/// 节点类型字段大小（1 字节）
+pub const NODE_TYPE_SIZE: usize = std::mem::size_of::<u8>();
+/// 节点类型字段偏移量（0 字节）
+pub const NODE_TYPE_OFFSET: usize = 0;
+/// 根节点标志字段大小（1 字节）
+pub const IS_ROOT_SIZE: usize = std::mem::size_of::<u8>();
+/// 根节点标志字段偏移量（1 字节）
+pub const IS_ROOT_OFFSET: usize = NODE_TYPE_SIZE;
+/// 父节点指针（页号）字段大小（4 字节，u32）
+pub const PARENT_POINTER_SIZE: usize = std::mem::size_of::<u32>();
+/// 父节点指针字段偏移量（2 字节）
+pub const PARENT_POINTER_OFFSET: usize = IS_ROOT_OFFSET + IS_ROOT_SIZE;
+/// 通用节点头部总大小（6 字节）
+pub const COMMON_NODE_HEADER_SIZE: usize = NODE_TYPE_SIZE + IS_ROOT_SIZE + PARENT_POINTER_SIZE;
+
+// 叶子节点头部（Leaf Node Header Layout）
+/// 单元格（Cell）数量字段大小（4 字节，u32）
+pub const LEAF_NODE_NUM_CELLS_SIZE: usize = std::mem::size_of::<u32>();
+/// 单元格数量字段偏移量（6 字节）
+pub const LEAF_NODE_NUM_CELLS_OFFSET: usize = COMMON_NODE_HEADER_SIZE;
+/// 叶子节点头部总大小（10 字节）
+pub const LEAF_NODE_HEADER_SIZE: usize = COMMON_NODE_HEADER_SIZE + LEAF_NODE_NUM_CELLS_SIZE;
+
+// 叶子节点主体（Leaf Node Body Layout）
+/// 键（Key，即 ID）字段大小（4 字节，u32）
+pub const LEAF_NODE_KEY_SIZE: usize = std::mem::size_of::<u32>();
+/// 键字段在单元格内的偏移量（0 字节）
+pub const LEAF_NODE_KEY_OFFSET: usize = 0;
+/// 值（Value，即序列化后的行）字段大小（291 字节）
+pub const LEAF_NODE_VALUE_SIZE: usize = ROW_SIZE;
+/// 值字段在单元格内的偏移量（4 字节）
+pub const LEAF_NODE_VALUE_OFFSET: usize = LEAF_NODE_KEY_OFFSET + LEAF_NODE_KEY_SIZE;
+/// 单个单元格总大小（4 + 291 = 295 字节）
+pub const LEAF_NODE_CELL_SIZE: usize = LEAF_NODE_KEY_SIZE + LEAF_NODE_VALUE_SIZE;
+/// 叶子节点用于存放单元格的总空间大小（4096 - 10 = 4086 字节）
+pub const LEAF_NODE_SPACE_FOR_CELLS: usize = PAGE_SIZE - LEAF_NODE_HEADER_SIZE;
+/// 叶子节点最大可容纳的单元格数量（4086 / 295 = 13 个）
+pub const LEAF_NODE_MAX_CELLS: usize = LEAF_NODE_SPACE_FOR_CELLS / LEAF_NODE_CELL_SIZE;
+
+// -----------------------------------------------------------------------------
+// 叶子节点数据操作辅助函数
+// -----------------------------------------------------------------------------
+
+/// 读取叶子节点中的单元格数量
+pub fn leaf_node_num_cells(node: &[u8]) -> u32 {
+    let bytes: [u8; 4] = node[LEAF_NODE_NUM_CELLS_OFFSET..LEAF_NODE_NUM_CELLS_OFFSET + 4]
+        .try_into()
+        .unwrap();
+    u32::from_le_bytes(bytes)
+}
+
+/// 设置叶子节点中的单元格数量
+pub fn set_leaf_node_num_cells(node: &mut [u8], num_cells: u32) {
+    node[LEAF_NODE_NUM_CELLS_OFFSET..LEAF_NODE_NUM_CELLS_OFFSET + 4]
+        .copy_from_slice(&num_cells.to_le_bytes());
+}
+
+/// 获取叶子节点中指定单元格的只读字节切片（295 字节）
+pub fn leaf_node_cell(node: &[u8], cell_num: usize) -> &[u8] {
+    let offset = LEAF_NODE_HEADER_SIZE + cell_num * LEAF_NODE_CELL_SIZE;
+    &node[offset..offset + LEAF_NODE_CELL_SIZE]
+}
+
+/// 获取叶子节点中指定单元格的可变字节切片（295 字节）
+pub fn leaf_node_cell_mut(node: &mut [u8], cell_num: usize) -> &mut [u8] {
+    let offset = LEAF_NODE_HEADER_SIZE + cell_num * LEAF_NODE_CELL_SIZE;
+    &mut node[offset..offset + LEAF_NODE_CELL_SIZE]
+}
+
+/// 获取叶子节点中指定单元格的键（u32 ID）
+pub fn leaf_node_key(node: &[u8], cell_num: usize) -> u32 {
+    let cell = leaf_node_cell(node, cell_num);
+    let bytes: [u8; 4] = cell[LEAF_NODE_KEY_OFFSET..LEAF_NODE_KEY_OFFSET + 4]
+        .try_into()
+        .unwrap();
+    u32::from_le_bytes(bytes)
+}
+
+/// 设置叶子节点中指定单元格的键（u32 ID）
+pub fn set_leaf_node_key(node: &mut [u8], cell_num: usize, key: u32) {
+    let cell = leaf_node_cell_mut(node, cell_num);
+    cell[LEAF_NODE_KEY_OFFSET..LEAF_NODE_KEY_OFFSET + 4].copy_from_slice(&key.to_le_bytes());
+}
+
+/// 获取叶子节点中指定单元格的值只读字节切片（291 字节）
+pub fn leaf_node_value(node: &[u8], cell_num: usize) -> &[u8] {
+    let cell = leaf_node_cell(node, cell_num);
+    &cell[LEAF_NODE_VALUE_OFFSET..LEAF_NODE_VALUE_OFFSET + LEAF_NODE_VALUE_SIZE]
+}
+
+/// 获取叶子节点中指定单元格的值可变字节切片（291 字节）
+pub fn leaf_node_value_mut(node: &mut [u8], cell_num: usize) -> &mut [u8] {
+    let cell = leaf_node_cell_mut(node, cell_num);
+    &mut cell[LEAF_NODE_VALUE_OFFSET..LEAF_NODE_VALUE_OFFSET + LEAF_NODE_VALUE_SIZE]
+}
+
+/// 初始化页面为叶子节点（单元格数量置 0，设置节点类型为 Leaf）
+pub fn initialize_leaf_node(node: &mut [u8]) {
+    node[NODE_TYPE_OFFSET] = NodeType::Leaf as u8;
+    node[IS_ROOT_OFFSET] = 0;
+    set_leaf_node_num_cells(node, 0);
+}
+
+/// 打印叶子节点结构（用于 .btree 元命令调试）
+pub fn print_leaf_node<W: Write>(node: &[u8], writer: &mut W) -> io::Result<()> {
+    let num_cells = leaf_node_num_cells(node);
+    writeln!(writer, "leaf (size {num_cells})")?;
+    for i in 0..num_cells as usize {
+        let key = leaf_node_key(node, i);
+        writeln!(writer, "  - {i} : {key}")?;
+    }
+    Ok(())
+}
+
+/// 打印系统常量（用于 .constants 元命令）
+pub fn print_constants<W: Write>(writer: &mut W) -> io::Result<()> {
+    writeln!(writer, "Constants:")?;
+    writeln!(writer, "ROW_SIZE: {ROW_SIZE}")?;
+    writeln!(writer, "COMMON_NODE_HEADER_SIZE: {COMMON_NODE_HEADER_SIZE}")?;
+    writeln!(writer, "LEAF_NODE_HEADER_SIZE: {LEAF_NODE_HEADER_SIZE}")?;
+    writeln!(writer, "LEAF_NODE_CELL_SIZE: {LEAF_NODE_CELL_SIZE}")?;
+    writeln!(
+        writer,
+        "LEAF_NODE_SPACE_FOR_CELLS: {LEAF_NODE_SPACE_FOR_CELLS}"
+    )?;
+    writeln!(writer, "LEAF_NODE_MAX_CELLS: {LEAF_NODE_MAX_CELLS}")?;
+    Ok(())
+}
 /// 数据行结构（硬编码的用户表 Schema）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -147,6 +291,7 @@ impl Row {
 pub struct Pager {
     file: File,
     file_length: u64,
+    num_pages: usize,
     pages: Vec<Option<Box<[u8; PAGE_SIZE]>>>,
 }
 
@@ -162,9 +307,19 @@ impl Pager {
 
         let file_length = file.metadata()?.len();
 
+        if file_length % PAGE_SIZE as u64 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Db file is not a whole number of pages. Corrupt file.",
+            ));
+        }
+
+        let num_pages = (file_length / PAGE_SIZE as u64) as usize;
+
         Ok(Self {
             file,
             file_length,
+            num_pages,
             pages: (0..TABLE_MAX_PAGES).map(|_| None).collect(),
         })
     }
@@ -172,6 +327,11 @@ impl Pager {
     /// 返回当前底层数据库文件的字节长度
     pub fn file_length(&self) -> u64 {
         self.file_length
+    }
+
+    /// 返回数据库文件中的页面总数
+    pub fn num_pages(&self) -> usize {
+        self.num_pages
     }
 
     /// 获取指定页号的 4KB 页面切片
@@ -191,30 +351,29 @@ impl Pager {
         if self.pages[page_num].is_none() {
             // Cache miss: 分配 4KB 堆内存
             let mut page = Box::new([0u8; PAGE_SIZE]);
-            let total_pages_in_file = self.file_length.div_ceil(PAGE_SIZE as u64);
 
-            if (page_num as u64) < total_pages_in_file {
+            if page_num < self.num_pages {
                 self.file
                     .seek(SeekFrom::Start((page_num * PAGE_SIZE) as u64))?;
-                let bytes_read = self.file.read(&mut page[..])?;
-                // 剩余未填满部分保持 0
-                if bytes_read < PAGE_SIZE {
-                    page[bytes_read..].fill(0);
-                }
+                self.file.read_exact(&mut page[..])?;
             }
 
             self.pages[page_num] = Some(page);
+
+            if page_num >= self.num_pages {
+                self.num_pages = page_num + 1;
+            }
         }
 
         Ok(self.pages[page_num].as_mut().unwrap())
     }
 
-    /// 将指定页号的前 `size` 字节刷写回磁盘文件
-    pub fn flush(&mut self, page_num: usize, size: usize) -> io::Result<()> {
+    /// 将指定页号的 4KB 完整页面刷写回磁盘文件
+    pub fn flush(&mut self, page_num: usize) -> io::Result<()> {
         if let Some(page) = &self.pages[page_num] {
             self.file
                 .seek(SeekFrom::Start((page_num * PAGE_SIZE) as u64))?;
-            self.file.write_all(&page[..size])?;
+            self.file.write_all(&page[..])?;
             self.file.flush()?;
         }
         Ok(())
@@ -237,75 +396,89 @@ pub enum ExecuteError {
 /// 持久化单表结构
 pub struct Table {
     pager: Pager,
-    num_rows: usize,
+    root_page_num: usize,
 }
 
 impl Table {
     /// 打开或新建数据库表
     ///
-    /// 打开文件并根据现有文件大小自动计算行数（`file_length / ROW_SIZE`）。
+    /// 若数据库文件为空（0 页），自动将第 0 页初始化为根叶子节点（Root Leaf Node）。
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let pager = Pager::open(path)?;
-        let num_rows = (pager.file_length() as usize) / ROW_SIZE;
-        Ok(Self { pager, num_rows })
+        let mut pager = Pager::open(path)?;
+        let root_page_num = 0;
+
+        if pager.num_pages() == 0 {
+            // 新建数据库文件：初始化 Page 0 为空叶子根节点
+            let root_node = pager.get_page(root_page_num)?;
+            initialize_leaf_node(root_node);
+        }
+
+        Ok(Self {
+            pager,
+            root_page_num,
+        })
     }
 
-    /// 当前表中已存储的总行数
-    pub fn num_rows(&self) -> usize {
-        self.num_rows
+    /// 获取根节点页号
+    pub fn root_page_num(&self) -> usize {
+        self.root_page_num
     }
 
-    /// 获取指向表起始位置的游标（指向第 0 行）
-    pub fn start(&mut self) -> Cursor<'_> {
+    /// 获取当前单节点表中已存储的行数（读取根叶子节点单元格数）
+    pub fn num_rows(&mut self) -> io::Result<usize> {
+        let root_node = self.pager.get_page(self.root_page_num)?;
+        Ok(leaf_node_num_cells(root_node) as usize)
+    }
+
+    /// 获取指向表起始位置的游标（指向根节点第 0 个单元格）
+    pub fn start(&mut self) -> io::Result<Cursor<'_>> {
         Cursor::table_start(self)
     }
 
-    /// 获取指向表末尾的游标（指向插入追加位置）
-    pub fn end(&mut self) -> Cursor<'_> {
+    /// 获取指向表末尾的游标（指向根节点插入追加位置）
+    pub fn end(&mut self) -> io::Result<Cursor<'_>> {
         Cursor::table_end(self)
     }
 
-    /// 将一行数据插入表中（追加模式，使用 Cursor 定位并写入）
+    /// 将一行数据插入表中（向末尾叶子节点单元格追加）
     pub fn insert(&mut self, row: &Row) -> Result<(), ExecuteError> {
-        if self.num_rows >= TABLE_MAX_ROWS {
+        let root_node = self
+            .pager
+            .get_page(self.root_page_num)
+            .map_err(|_| ExecuteError::IoError)?;
+        if leaf_node_num_cells(root_node) as usize >= LEAF_NODE_MAX_CELLS {
             return Err(ExecuteError::TableFull);
         }
 
-        {
-            let mut cursor = self.end();
-            let slot = cursor.value_mut().map_err(|_| ExecuteError::IoError)?;
-            row.serialize(slot);
-        }
-        self.num_rows += 1;
-        Ok(())
+        let mut cursor = self.end().map_err(|_| ExecuteError::IoError)?;
+        leaf_node_insert(&mut cursor, row.id, row)
     }
 
     /// 查询并格式化打印表中所有行（使用 Cursor 顺序遍历）
     pub fn select_all<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        let mut cursor = self.start();
+        let mut cursor = self.start()?;
         while !cursor.end_of_table {
             let slot = cursor.value()?;
             let row = Row::deserialize(slot);
             writeln!(writer, "({}, {}, {})", row.id, row.username, row.email)?;
-            cursor.advance();
+            cursor.advance()?;
         }
         Ok(())
     }
 
-    /// 关闭数据库连接，将所有完整页及末尾部分页刷写回磁盘
+    /// 打印 B-Tree 结构（用于 .btree 元命令）
+    pub fn print_tree<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        writeln!(writer, "Tree:")?;
+        let root_node = self.pager.get_page(self.root_page_num)?;
+        print_leaf_node(root_node, writer)?;
+        Ok(())
+    }
+
+    /// 关闭数据库连接，将所有已分配页刷写回磁盘
     pub fn db_close(&mut self) -> io::Result<()> {
-        let num_full_pages = self.num_rows / ROWS_PER_PAGE;
-        for i in 0..num_full_pages {
-            self.pager.flush(i, PAGE_SIZE)?;
+        for i in 0..self.pager.num_pages() {
+            self.pager.flush(i)?;
         }
-
-        // 末尾可能存在不满一整页的剩余行，将其按实际占用字节数刷盘
-        let num_additional_rows = self.num_rows % ROWS_PER_PAGE;
-        if num_additional_rows > 0 {
-            self.pager
-                .flush(num_full_pages, num_additional_rows * ROW_SIZE)?;
-        }
-
         Ok(())
     }
 }
@@ -327,58 +500,94 @@ impl Drop for Table {
 pub struct Cursor<'a> {
     /// 借用的数据表可变引用
     pub table: &'a mut Table,
-    /// 当前指向的逻辑行号
-    pub row_num: usize,
+    /// 当前指向的页面编号（Page Number）
+    pub page_num: usize,
+    /// 当前页面内的单元格编号（Cell Number）
+    pub cell_num: usize,
     /// 是否已越过表末尾（One past the last element）
     pub end_of_table: bool,
 }
 
 impl<'a> Cursor<'a> {
-    /// 在指定表起始位置创建新游标（指向第 0 行）
-    pub fn table_start(table: &'a mut Table) -> Self {
-        let end_of_table = table.num_rows == 0;
-        Self {
+    /// 在指定表起始位置创建新游标（指向根节点第 0 个单元格）
+    pub fn table_start(table: &'a mut Table) -> io::Result<Self> {
+        let root_page_num = table.root_page_num;
+        let root_node = table.pager.get_page(root_page_num)?;
+        let num_cells = leaf_node_num_cells(root_node);
+        let end_of_table = num_cells == 0;
+        Ok(Self {
             table,
-            row_num: 0,
+            page_num: root_page_num,
+            cell_num: 0,
             end_of_table,
-        }
+        })
     }
 
-    /// 在指定表末尾位置创建新游标（指向表末尾追加位置）
-    pub fn table_end(table: &'a mut Table) -> Self {
-        let num_rows = table.num_rows;
-        Self {
+    /// 在指定表末尾位置创建新游标（指向根节点追加单元格位置）
+    pub fn table_end(table: &'a mut Table) -> io::Result<Self> {
+        let root_page_num = table.root_page_num;
+        let root_node = table.pager.get_page(root_page_num)?;
+        let num_cells = leaf_node_num_cells(root_node) as usize;
+        Ok(Self {
             table,
-            row_num: num_rows,
+            page_num: root_page_num,
+            cell_num: num_cells,
             end_of_table: true,
-        }
+        })
     }
 
-    /// 获取当前游标所指向槽位的只读字节切片（291 字节）
+    /// 获取当前游标所指向单元格的值只读字节切片（291 字节）
     pub fn value(&mut self) -> io::Result<&[u8]> {
-        let page_num = self.row_num / ROWS_PER_PAGE;
-        let page = self.table.pager.get_page(page_num)?;
-        let row_offset = self.row_num % ROWS_PER_PAGE;
-        let byte_offset = row_offset * ROW_SIZE;
-        Ok(&page[byte_offset..byte_offset + ROW_SIZE])
+        let page = self.table.pager.get_page(self.page_num)?;
+        Ok(leaf_node_value(page, self.cell_num))
     }
 
-    /// 获取当前游标所指向槽位的可变字节切片（291 字节）
+    /// 获取当前游标所指向单元格的值可变字节切片（291 字节）
     pub fn value_mut(&mut self) -> io::Result<&mut [u8]> {
-        let page_num = self.row_num / ROWS_PER_PAGE;
-        let page = self.table.pager.get_page(page_num)?;
-        let row_offset = self.row_num % ROWS_PER_PAGE;
-        let byte_offset = row_offset * ROW_SIZE;
-        Ok(&mut page[byte_offset..byte_offset + ROW_SIZE])
+        let page = self.table.pager.get_page(self.page_num)?;
+        Ok(leaf_node_value_mut(page, self.cell_num))
     }
 
-    /// 将游标前进到下一行
-    pub fn advance(&mut self) {
-        self.row_num += 1;
-        if self.row_num >= self.table.num_rows {
+    /// 将游标前进到下一个单元格
+    pub fn advance(&mut self) -> io::Result<()> {
+        let page = self.table.pager.get_page(self.page_num)?;
+        let num_cells = leaf_node_num_cells(page) as usize;
+        self.cell_num += 1;
+        if self.cell_num >= num_cells {
             self.end_of_table = true;
         }
+        Ok(())
     }
+}
+
+/// 在叶子节点的指定游标位置插入键值对
+pub fn leaf_node_insert(cursor: &mut Cursor, key: u32, value: &Row) -> Result<(), ExecuteError> {
+    let node = cursor
+        .table
+        .pager
+        .get_page(cursor.page_num)
+        .map_err(|_| ExecuteError::IoError)?;
+
+    let num_cells = leaf_node_num_cells(node) as usize;
+    if num_cells >= LEAF_NODE_MAX_CELLS {
+        // 节点已满（Part 8 尚未实现叶子节点分裂 Split）
+        return Err(ExecuteError::TableFull);
+    }
+
+    if cursor.cell_num < num_cells {
+        // 向右移动单元格为新单元格腾出空间
+        let src_start = LEAF_NODE_HEADER_SIZE + cursor.cell_num * LEAF_NODE_CELL_SIZE;
+        let src_end = LEAF_NODE_HEADER_SIZE + num_cells * LEAF_NODE_CELL_SIZE;
+        let dst_start = LEAF_NODE_HEADER_SIZE + (cursor.cell_num + 1) * LEAF_NODE_CELL_SIZE;
+        node.copy_within(src_start..src_end, dst_start);
+    }
+
+    set_leaf_node_num_cells(node, (num_cells + 1) as u32);
+    set_leaf_node_key(node, cursor.cell_num, key);
+    let val_slot = leaf_node_value_mut(node, cursor.cell_num);
+    value.serialize(val_slot);
+
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -548,6 +757,16 @@ impl Repl {
                 Ok(MetaCommand::Exit) => {
                     self.table.db_close()?;
                     Ok(ReplAction::Exit)
+                }
+                Ok(MetaCommand::Constants) => {
+                    print_constants(writer)?;
+                    writer.flush()?;
+                    Ok(ReplAction::Continue)
+                }
+                Ok(MetaCommand::BTree) => {
+                    self.table.print_tree(writer)?;
+                    writer.flush()?;
+                    Ok(ReplAction::Continue)
                 }
                 Err(MetaCommandError::UnrecognizedCommand(cmd)) => {
                     writeln!(writer, "Unrecognized command '{cmd}'")?;

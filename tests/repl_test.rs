@@ -1,6 +1,6 @@
 use db_tutorial_rust::{
-    COLUMN_EMAIL_SIZE, COLUMN_USERNAME_SIZE, Cursor as DbCursor, ROWS_PER_PAGE, Repl, Row,
-    TABLE_MAX_ROWS, Table,
+    COLUMN_EMAIL_SIZE, COLUMN_USERNAME_SIZE, Cursor as DbCursor, LEAF_NODE_MAX_CELLS, Repl, Row,
+    Table,
 };
 use std::fs;
 use std::io::Cursor;
@@ -123,13 +123,13 @@ fn test_keeps_data_after_closing_connection() {
     }
 }
 
-/// 测试跨页数据的持久化（多页连续写入与重连恢复）
+/// 测试叶子节点满容量数据的持久化（连续写入 13 行与重连恢复）
 #[test]
-fn test_multi_page_persistence() {
+fn test_leaf_node_full_persistence() {
     let db = TempDb::new();
-    let total_test_rows = ROWS_PER_PAGE * 2 + 5; // 超过 2 页，跨 3 页
+    let total_test_rows = LEAF_NODE_MAX_CELLS;
 
-    // 会话 1：插入多页数据
+    // 会话 1：插入满叶子节点数据
     {
         let mut repl1 = Repl::open(db.path()).expect("打开数据库失败");
         let mut script = String::new();
@@ -146,7 +146,7 @@ fn test_multi_page_persistence() {
     // 会话 2：重新连接并查询
     {
         let mut repl2 = Repl::open(db.path()).expect("打开数据库失败");
-        assert_eq!(repl2.table().num_rows(), total_test_rows);
+        assert_eq!(repl2.table_mut().num_rows().unwrap(), total_test_rows);
 
         let input = Cursor::new("select\n.exit\n");
         let mut output = Vec::new();
@@ -259,12 +259,12 @@ fn test_statement_unrecognized() {
     );
 }
 
-/// 测试表格达到最大容量（1400 行）时的边界处理
+/// 测试表格达到叶子节点单节点最大容量（13 行）时的边界处理
 #[test]
 fn test_table_full_error() {
     let db = TempDb::new();
     let mut script = String::new();
-    for i in 1..=(TABLE_MAX_ROWS + 1) {
+    for i in 1..=(LEAF_NODE_MAX_CELLS + 1) {
         script.push_str(&format!("insert {i} user{i} person{i}@example.com\n"));
     }
     script.push_str(".exit\n");
@@ -283,7 +283,7 @@ fn test_table_full_error() {
             .iter()
             .any(|&line| line.contains("Error: Table full."))
     );
-    assert_eq!(repl.table().num_rows(), TABLE_MAX_ROWS);
+    assert_eq!(repl.table_mut().num_rows().unwrap(), LEAF_NODE_MAX_CELLS);
 }
 
 /// 测试空表上的 Cursor 起始状态与边界标记
@@ -292,14 +292,17 @@ fn test_cursor_empty_table() {
     let db = TempDb::new();
     let mut table = Table::open(db.path()).expect("打开数据库失败");
 
-    let start_cursor = DbCursor::table_start(&mut table);
-    assert_eq!(start_cursor.row_num, 0);
+    let start_cursor = DbCursor::table_start(&mut table).expect("获取起始游标失败");
+    assert_eq!(start_cursor.page_num, 0);
+    assert_eq!(start_cursor.cell_num, 0);
     assert!(start_cursor.end_of_table);
 
-    let end_cursor = DbCursor::table_end(&mut table);
-    assert_eq!(end_cursor.row_num, 0);
+    let end_cursor = DbCursor::table_end(&mut table).expect("获取末尾游标失败");
+    assert_eq!(end_cursor.page_num, 0);
+    assert_eq!(end_cursor.cell_num, 0);
     assert!(end_cursor.end_of_table);
 }
+
 /// 测试使用 Cursor 顺序遍历多行数据及 advance 状态推进
 #[test]
 fn test_cursor_traversal_and_advance() {
@@ -313,23 +316,24 @@ fn test_cursor_traversal_and_advance() {
     for row in &rows {
         table.insert(row).expect("插入行应成功");
     }
-    assert_eq!(table.num_rows(), 3);
+    assert_eq!(table.num_rows().unwrap(), 3);
 
     // 使用 Cursor 逐行遍历并验证每一行数据与状态
-    let mut cursor = table.start();
+    let mut cursor = table.start().expect("获取起始游标成功");
     for (i, expected_row) in rows.iter().enumerate() {
-        assert_eq!(cursor.row_num, i);
+        assert_eq!(cursor.page_num, 0);
+        assert_eq!(cursor.cell_num, i);
         assert!(!cursor.end_of_table);
 
         let slot = cursor.value().expect("读取槽位数据应成功");
         let actual_row = Row::deserialize(slot);
         assert_eq!(&actual_row, expected_row);
 
-        cursor.advance();
+        cursor.advance().expect("游标推进成功");
     }
 
     // 遍历完毕后，游标应处于表末尾状态
-    assert_eq!(cursor.row_num, 3);
+    assert_eq!(cursor.cell_num, 3);
     assert!(cursor.end_of_table);
 }
 
@@ -345,14 +349,14 @@ fn test_cursor_value_mut_modification() {
     // 使用 Cursor 获得可变槽位并写入新数据
     let updated_row = Row::new(1, "alice_updated", "alice_new@example.com");
     {
-        let mut cursor = table.start();
+        let mut cursor = table.start().expect("获取起始游标成功");
         assert!(!cursor.end_of_table);
         let slot = cursor.value_mut().expect("获取可变槽位成功");
         updated_row.serialize(slot);
     }
 
     // 再次读回验证修改已生效
-    let mut cursor = table.start();
+    let mut cursor = table.start().expect("获取起始游标成功");
     let slot = cursor.value().expect("读取槽位成功");
     let row = Row::deserialize(slot);
     assert_eq!(row, updated_row);
@@ -369,7 +373,77 @@ fn test_cursor_end_position() {
         table.insert(&row).expect("插入成功");
     }
 
-    let end_cursor = table.end();
-    assert_eq!(end_cursor.row_num, 5);
+    let end_cursor = table.end().expect("获取末尾游标成功");
+    assert_eq!(end_cursor.page_num, 0);
+    assert_eq!(end_cursor.cell_num, 5);
     assert!(end_cursor.end_of_table);
+}
+
+/// 测试 .constants 元命令打印常量
+#[test]
+fn test_constants_meta_command() {
+    let db = TempDb::new();
+    let mut repl = Repl::open(db.path()).expect("打开数据库失败");
+
+    let input = Cursor::new(".constants\n.exit\n");
+    let mut output = Vec::new();
+
+    repl.run(input, &mut output).expect("运行成功");
+
+    let output_str = String::from_utf8(output).expect("合法的 UTF-8 输出");
+    let expected = "\
+db > Constants:
+ROW_SIZE: 291
+COMMON_NODE_HEADER_SIZE: 6
+LEAF_NODE_HEADER_SIZE: 10
+LEAF_NODE_CELL_SIZE: 295
+LEAF_NODE_SPACE_FOR_CELLS: 4086
+LEAF_NODE_MAX_CELLS: 13
+db > ";
+    assert_eq!(output_str, expected);
+}
+
+/// 测试 .btree 元命令打印单节点 B-Tree 结构
+#[test]
+fn test_btree_structure_print() {
+    let db = TempDb::new();
+    let mut repl = Repl::open(db.path()).expect("打开数据库失败");
+
+    let script = "\
+insert 3 user3 person3@example.com
+insert 1 user1 person1@example.com
+insert 2 user2 person2@example.com
+.btree
+.exit
+";
+    let input = Cursor::new(script);
+    let mut output = Vec::new();
+
+    repl.run(input, &mut output).expect("运行成功");
+
+    let output_str = String::from_utf8(output).expect("合法的 UTF-8 输出");
+    let expected = "\
+db > Executed.
+db > Executed.
+db > Executed.
+db > Tree:
+leaf (size 3)
+  - 0 : 3
+  - 1 : 1
+  - 2 : 2
+db > ";
+    assert_eq!(output_str, expected);
+}
+
+/// 测试损坏的数据库文件（非 4KB 整数倍长度）在打开时报错
+#[test]
+fn test_corrupt_db_file_error() {
+    let db = TempDb::new();
+    // 写入 100 字节（非 4096 整数倍）
+    fs::write(db.path(), vec![0u8; 100]).expect("写入测试损坏文件");
+
+    let result = Repl::open(db.path());
+    assert!(result.is_err());
+    let err = result.err().unwrap();
+    assert!(err.to_string().contains("not a whole number of pages"));
 }
